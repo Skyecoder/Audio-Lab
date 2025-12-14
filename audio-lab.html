@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Audio Lab</title>
+    
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <style>
+        :root {
+            --bg: #09090b; --panel: #18181b; --surf: #27272a;
+            --text: #e4e4e7; --dim: #a1a1aa; --pop: #fbbf24;
+        }
+        body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, sans-serif; overflow: hidden; }
+        
+        main {
+            height: 100vh; margin-right: 340px;
+            display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center;
+        }
+        h1 { margin-bottom: 1rem; color: #fff; }
+        p { color: var(--dim); max-width: 60ch; line-height: 1.6; }
+
+        aside {
+            position: fixed; right: 0; top: 0; bottom: 0; width: 340px;
+            background: var(--panel); border-left: 1px solid #333;
+            display: flex; flex-direction: column; z-index: 10;
+        }
+        .scope { height: 240px; background: #000; border-bottom: 1px solid #333; position: relative; }
+        canvas { display: block; width: 100%; height: 100%; }
+
+        .ctrls { padding: 24px; display: flex; flex-direction: column; gap: 20px; overflow-y: auto; }
+        .row { display: flex; flex-direction: column; gap: 8px; }
+        label { display: flex; justify-content: space-between; font-size: 0.8rem; font-weight: 500; color: var(--dim); }
+        .val { font-family: monospace; color: var(--text); }
+
+        .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; background: var(--surf); padding: 4px; border-radius: 6px; }
+        .btn-wave {
+            background: none; border: none; color: var(--dim); padding: 8px 0; border-radius: 4px; 
+            cursor: pointer; font-weight: 700; font-size: 0.7rem;
+        }
+        .btn-wave:hover { color: #fff; background: #ffffff0d; }
+        .btn-wave.active { background: #3f3f46; color: #fff; }
+
+        input[type=range] { width: 100%; cursor: pointer; accent-color: var(--pop); }
+        
+        .btn-go {
+            margin-top: auto; background: var(--surf); color: var(--text); border: 1px solid #3f3f46;
+            padding: 16px; border-radius: 6px; font-weight: 600; cursor: pointer; letter-spacing: 0.05em;
+        }
+        .btn-go:hover { background: #3f3f46; }
+        .btn-go.active { border-color: var(--pop); color: var(--pop); background: #fbbf241a; }
+
+        .inp-lim {
+            background: var(--surf); border: 1px solid #333; color: var(--text);
+            font-family: monospace; width: 60px; text-align: right; border-radius: 4px; padding: 2px 4px;
+        }
+    </style>
+</head>
+<body>
+
+<main>
+    <h1>Audio Lab</h1>
+    <p>Web Audio API playground. Additive synthesis + real-time scoping.</p>
+    <p>MIT License.</p>
+</main>
+
+<div id="root"></div>
+
+<script type="text/babel">
+    const { useState, useRef, useEffect } = React;
+
+    // Static wave tables to avoid GC thrashing in render loop
+    const ORGAN_REAL = new Float32Array([0, 1, 0, 0.5, 0, 0.25, 0, 0.125]);
+    const SYNTH_REAL = new Float32Array([0, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1]);
+
+    const Oscillator = () => {
+        const [on, setOn] = useState(false);
+        const [freq, setFreq] = useState(220);
+        const [gain, setGain] = useState(0.5);
+        const [type, setType] = useState('sine');
+        const [lim, setLim] = useState(5000);
+
+        const cvs = useRef(null);
+        const actx = useRef(null);
+        const nodes = useRef(null);
+        const raf = useRef(null);
+
+        const init = () => {
+            if (actx.current) return;
+
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            const ctx = new Ctx({ latencyHint: 'interactive' });
+            
+            const osc = ctx.createOscillator();
+            const g = ctx.createGain();
+            const ana = ctx.createAnalyser();
+
+            setWave(osc, type, ctx);
+            osc.frequency.value = freq;
+            g.gain.value = 0;
+            ana.fftSize = 8192; // 8k buffer = good balance
+
+            // Osc -> Ana -> Gain -> Out (Ana before gain so visuals work when muted)
+            osc.connect(ana);
+            ana.connect(g);
+            g.connect(ctx.destination);
+
+            osc.start();
+
+            actx.current = ctx;
+            nodes.current = { osc, g, ana };
+        };
+
+        const setWave = (osc, t, ctx) => {
+            if (['sine', 'square', 'sawtooth', 'triangle'].includes(t)) {
+                osc.type = t;
+                return;
+            }
+            // Additive synthesis
+            const real = t === 'organ' ? ORGAN_REAL : SYNTH_REAL;
+            const imag = new Float32Array(real.length);
+            osc.setPeriodicWave(ctx.createPeriodicWave(real, imag));
+        };
+
+        const toggle = async () => {
+            if (!actx.current) init();
+            const ctx = actx.current;
+            if (ctx.state === 'suspended') await ctx.resume();
+
+            const t = ctx.currentTime;
+            const g = nodes.current.g;
+
+            // 50ms ramp avoids clicking artifacts
+            const val = on ? 0 : gain;
+            g.gain.setTargetAtTime(val, t, 0.05);
+            
+            setOn(!on);
+        };
+
+        const loop = () => {
+            if (!cvs.current) return;
+            const ctx = cvs.current.getContext('2d');
+            const cv = cvs.current;
+            
+            // Retina fix
+            const dpr = window.devicePixelRatio || 1;
+            const rect = cv.getBoundingClientRect();
+            if (cv.width !== rect.width * dpr) {
+                cv.width = rect.width * dpr;
+                cv.height = rect.height * dpr;
+                ctx.scale(dpr, dpr);
+            }
+
+            const w = rect.width;
+            const h = rect.height;
+
+            // Clear
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, w, h);
+            ctx.strokeStyle = '#222';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(0, h/2); ctx.lineTo(w, h/2);
+            ctx.stroke();
+
+            if (!nodes.current) {
+                raf.current = requestAnimationFrame(loop);
+                return;
+            }
+
+            const ana = nodes.current.ana;
+            const data = new Float32Array(ana.fftSize);
+            ana.getFloatTimeDomainData(data);
+
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#fbbf24';
+            ctx.beginPath();
+
+            // Lock phase
+            let trigger = 0;
+            for (let i = 0; i < data.length/2; i++) {
+                if (data[i] < 0 && data[i+1] >= 0) {
+                    trigger = i;
+                    break;
+                }
+            }
+
+            // Zoom based on freq
+            const safeHz = Math.max(freq, 60);
+            const cycle = actx.current.sampleRate / safeHz;
+            const renderLen = cycle * 4; 
+            const step = w / renderLen;
+
+            let x = 0;
+            for (let i = 0; i < renderLen; i++) {
+                const idx = trigger + i;
+                if (idx >= data.length) break;
+                
+                const y = (h/2) + (data[idx] * (h * 0.45));
+                i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+                x += step;
+            }
+            ctx.stroke();
+            raf.current = requestAnimationFrame(loop);
+        };
+
+        useEffect(() => {
+            raf.current = requestAnimationFrame(loop);
+            return () => cancelAnimationFrame(raf.current);
+        }, [freq]); // Re-sync draw loop on freq change
+
+        // Audio param updates
+        useEffect(() => {
+            if (!nodes.current) return;
+            const t = actx.current.currentTime;
+            
+            nodes.current.osc.frequency.setTargetAtTime(freq, t, 0.05);
+            setWave(nodes.current.osc, type, actx.current);
+            
+            if (on) nodes.current.g.gain.setTargetAtTime(gain, t, 0.05);
+
+        }, [freq, gain, type, on]);
+
+        return (
+            <aside>
+                <div style={{padding: 20, textAlign: 'center', borderBottom: '1px solid #333'}}>
+                    <span style={{fontSize: '0.9rem', fontWeight: 600, color: '#a1a1aa'}}>OSC A</span>
+                </div>
+
+                <div className="scope">
+                    <canvas ref={cvs} />
+                </div>
+
+                <div className="ctrls">
+                    <div className="row">
+                        <label>Waveform</label>
+                        <div className="grid">
+                            {['sine', 'triangle', 'square', 'sawtooth', 'organ', 'synth'].map(w => (
+                                <button key={w}
+                                    className={`btn-wave ${type === w ? 'active' : ''}`}
+                                    onClick={() => setType(w)}>
+                                    {w.slice(0, 4).toUpperCase()}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+
+                    <div className="row">
+                        <label>Freq <span className="val">{freq} Hz</span></label>
+                        <input type="range" min="20" max={lim} step="1" value={freq} onChange={e => setFreq(+e.target.value)} />
+                        
+                        <div style={{display: 'flex', justifyContent: 'flex-end', gap: 8, fontSize: '0.75rem', color: '#666'}}>
+                            Limit: <input className="inp-lim" type="number" value={lim} onChange={e => setLim(+e.target.value)} />
+                        </div>
+                    </div>
+
+                    <div className="row">
+                        <label>Gain <span className="val">{(gain * 100).toFixed(0)}%</span></label>
+                        <input type="range" min="0" max="1" step="0.01" value={gain} onChange={e => setGain(+e.target.value)} />
+                    </div>
+
+                    <button className={`btn-go ${on ? 'active' : ''}`} onClick={toggle}>
+                        {on ? 'STOP' : 'START'}
+                    </button>
+                </div>
+            </aside>
+        );
+    };
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<Oscillator />);
+</script>
+
+</body>
+</html>
